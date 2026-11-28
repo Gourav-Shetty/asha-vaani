@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    font-family:
+      system-ui,
+      -apple-system,
+      "Segoe UI",
+      Roboto,
+      "Noto Sans Kannada",
+      "Nirmala UI",
+      "Tunga",
+      "Kannada Sangam MN",
+      sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@keyframes mic-ripple {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.38);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes voice-wave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-mic-ripple {
+  animation: mic-ripple 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-voice-wave {
+  animation: voice-wave 0.75s ease-in-out infinite;
+  transform-origin: center;
+}
+
+.hold-to-talk-surface {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
