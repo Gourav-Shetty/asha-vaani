@@ -2,9 +2,9 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "AshaVaani | Kavitha • Hubli ASHA Field Log",
+  title: "AshaVaani | Kavitha ASHA Field Log",
   description:
-    "Mobile-first Kannada voice-led public health record prototype for Kavitha ASHA in Hubli, Karnataka.",
+    "Mobile-first Kannada and English voice-led public health record prototype for ASHA workers in Karnataka.",
 };
 
 export const viewport: Viewport = {

@@ -4,6 +4,7 @@ import {
   DEMO_VISIT_TRANSCRIPT,
   parseVisitTranscript,
   patchField,
+  translateKannadaToEnglish,
   type VisitDraft,
 } from "@/lib/parser";
 
@@ -20,8 +21,10 @@ interface ParsedRequestPayload {
 }
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-transcribe";
+const GEMINI_TEXT_MODEL = "gemini-3.5-flash";
 const MIN_REAL_AUDIO_BYTES = 64;
 const DEMO_LATENCY_MS = 1000;
+const KANNADA_SCRIPT_PATTERN = /[\u0C80-\u0CFF]/;
 
 const PLACEHOLDER_KEYS = new Set([
   "your_key_here",
@@ -32,8 +35,8 @@ const PLACEHOLDER_KEYS = new Set([
 
 const UNCLEAR_PAYLOAD = {
   status: "unclear" as const,
-  badge: "Kelisuttilla",
-  speech: "Audio save aagide, aamele nodona",
+  badge: "Audio Unclear",
+  speech: "Audio note saved for review.",
 };
 
 function delay(ms: number): Promise<void> {
@@ -240,7 +243,8 @@ async function transcribeWithGemini(
         transcription_config: {
           language_codes: ["kn-IN", "en-IN"],
           custom_vocabulary: [
-            "Hubli",
+            "ward",
+            "household",
             "Anitha",
             "Kavitha",
             "polio drop",
@@ -280,6 +284,40 @@ async function transcribeWithGemini(
   }
 }
 
+async function translateTranscriptWithGemini(
+  rawTranscript: string,
+  apiKey: string
+): Promise<string> {
+  const trimmed = rawTranscript.trim();
+  if (!trimmed) return "";
+
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    const interaction = await ai.interactions.create({
+      model: GEMINI_TEXT_MODEL,
+      input:
+        "Translate the following Kannada or mixed Kannada-English ASHA community health worker visit transcript " +
+        "into 1-2 clear, natural English sentences. Preserve all person names, ward numbers, children count, " +
+        "treatments/doses (e.g. Polio Drop, Iron Tablets (IFA), BCG Vaccine, ORS, ANC Checkup, Vitamin A), " +
+        "and follow-up dates accurately. Output only the English translation without Kannada script.\n\n" +
+        `Transcript: "${trimmed}"`,
+    });
+
+    if (interaction.status === "failed") {
+      return translateKannadaToEnglish(trimmed);
+    }
+
+    const translated = extractInteractionText(interaction);
+    if (!translated || KANNADA_SCRIPT_PATTERN.test(translated)) {
+      return translateKannadaToEnglish(trimmed);
+    }
+
+    return translated;
+  } catch {
+    return translateKannadaToEnglish(trimmed);
+  }
+}
+
 async function tryGeminiPatchFallback(
   state: VisitDraft,
   transcript: string,
@@ -288,7 +326,7 @@ async function tryGeminiPatchFallback(
   try {
     const ai = new GoogleGenAI({ apiKey });
     const interaction = await ai.interactions.create({
-      model: "gemini-3.5-flash",
+      model: GEMINI_TEXT_MODEL,
       input:
         `Current ASHA visit draft JSON: ${JSON.stringify({
           household: state.household,
@@ -320,16 +358,45 @@ async function tryGeminiPatchFallback(
 function buildParsedResponse(
   transcript: string,
   source: "gemini" | "speech-recognition" | "demo",
-  fallback = false
+  fallback = false,
+  englishTranslation?: string
 ) {
-  const parsed = parseVisitTranscript(transcript, { source });
+  let parsed = parseVisitTranscript(transcript, {
+    source,
+    ...(englishTranslation ? { englishTranslation } : {}),
+  });
+
+  if (
+    parsed.status === "unclear" &&
+    englishTranslation &&
+    englishTranslation.trim().length > 0 &&
+    !/kelisuttilla|ಕೇಳಿಸುತ್ತಿಲ್ಲ|ಕೇಳಿಸ್ತಿಲ್ಲ|audio unclear/i.test(transcript)
+  ) {
+    const reparsed = parseVisitTranscript(englishTranslation, {
+      source,
+      englishTranslation,
+    });
+    if (reparsed.status === "ok") {
+      parsed = {
+        status: "ok",
+        draft: {
+          ...reparsed.draft,
+          rawTranscription: transcript,
+        },
+      };
+    }
+  }
 
   if (parsed.status === "unclear") {
     return NextResponse.json(
       {
         ...UNCLEAR_PAYLOAD,
         reason: parsed.reason,
-        transcription: transcript,
+        transcription:
+          englishTranslation?.trim() ||
+          translateKannadaToEnglish(transcript) ||
+          transcript,
+        rawTranscription: transcript,
         source,
         ...(fallback ? { fallback: true } : {}),
       },
@@ -340,7 +407,8 @@ function buildParsedResponse(
   return NextResponse.json(
     {
       status: "ok" as const,
-      transcription: transcript,
+      transcription: parsed.draft.transcription,
+      rawTranscription: parsed.draft.rawTranscription ?? transcript,
       draft: parsed.draft,
       source,
       ...(fallback ? { fallback: true } : {}),
@@ -359,7 +427,10 @@ export async function POST(request: Request) {
         ...UNCLEAR_PAYLOAD,
         source: "unclear" as const,
         ...(payload.browserTranscript
-          ? { transcription: payload.browserTranscript }
+          ? {
+              transcription: translateKannadaToEnglish(payload.browserTranscript),
+              rawTranscription: payload.browserTranscript,
+            }
           : {}),
       },
       { status: 200 }
@@ -424,12 +495,21 @@ export async function POST(request: Request) {
     payload.audioBlob.size > MIN_REAL_AUDIO_BYTES
   ) {
     try {
-      const geminiTranscript = await transcribeWithGemini(
+      const rawTranscript = await transcribeWithGemini(
         payload.audioBlob,
         geminiKey,
         getGeminiModel()
       );
-      return buildParsedResponse(geminiTranscript, "gemini");
+      const englishTranslation = await translateTranscriptWithGemini(
+        rawTranscript,
+        geminiKey
+      );
+      return buildParsedResponse(
+        rawTranscript,
+        "gemini",
+        false,
+        englishTranslation
+      );
     } catch (error) {
       console.warn(
         "Gemini transcription failed; falling back:",

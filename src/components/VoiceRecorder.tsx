@@ -21,6 +21,7 @@ import {
   Users,
   Volume2,
   WifiOff,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -30,14 +31,15 @@ import {
   createUnclearVisitRecord,
   DEMO_VISIT_TRANSCRIPT,
   draftToVisitRecords,
-  formatKannadaHouseCountSpeech,
+  formatHouseCountSpeech,
   isConfirmCommand,
   isRejectCommand,
   isSummaryCommand,
   parseVisitTranscript,
   patchField,
-  PRE_SEEDED_HUBLI_RECORDS,
+  PRE_SEEDED_RECORDS,
   recordsToCsv,
+  unclearRecordToDraft,
   type VisitDraft,
   type VisitRecordItem,
 } from "@/lib/parser";
@@ -47,11 +49,18 @@ interface VoiceRecorderProps {
 }
 
 type MicStatus = "requesting" | "ready" | "denied" | "unsupported";
-type EditableField = "children_count" | "dose" | "follow_up_date" | "household";
+type EditableField =
+  | "children_count"
+  | "ward"
+  | "household"
+  | "member_name"
+  | "dose"
+  | "follow_up_date";
 
 interface ProcessAudioTranscribeOkResponse {
   status: "ok";
   transcription: string;
+  rawTranscription?: string;
   draft: VisitDraft;
   source: "gemini" | "speech-recognition" | "demo";
   fallback?: boolean;
@@ -63,6 +72,7 @@ interface ProcessAudioUnclearResponse {
   speech: string;
   reason?: string;
   transcription?: string;
+  rawTranscription?: string;
 }
 
 interface ProcessAudioPatchOkResponse {
@@ -124,21 +134,35 @@ type WindowWithSpeechRecognition = Window & {
   webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
 };
 
-const STORAGE_KEY = "ashavaani_hubli_records_v1";
-const GREETING_TEXT = "Namaskara. Yaava maneyinda baruttiddira?";
-const UNCLEAR_SPEECH = "Audio save aagide, aamele nodona";
-const FIELD_CHOICE_SPEECH = "Yaava maahiti badalayisabeku?";
-const QUICK_CORRECTION_PILL = "Badalayisi, makkalu moovaru";
+const STORAGE_KEY = "ashavaani_en_records_v1";
+const GREETING_TEXT = "Hello. Which house are you visiting?";
+const UNCLEAR_SPEECH_TEXT = "Audio note saved for review.";
+const FIELD_CHOICE_TEXT = "Which detail needs changing?";
+const REVIEW_OPEN_SPEECH_TEXT =
+  "Reviewing unclear audio note. Hold the mic to re-speak, or edit the fields below.";
+const QUICK_CORRECTION_COMMAND = "Badalayisi, makkalu moovaru";
 
 const EDITABLE_FIELD_CHIPS: Array<{
   key: EditableField;
   label: string;
-  kannada: string;
 }> = [
-  { key: "children_count", label: "Children Count", kannada: "ಮಕ್ಕಳ ಸಂಖ್ಯೆ" },
-  { key: "dose", label: "Dose", kannada: "ಔಷಧಿ / ಲಸಿಕೆ" },
-  { key: "follow_up_date", label: "Follow-up", kannada: "ಮುಂದಿನ ಭೇಟಿ" },
-  { key: "household", label: "Household", kannada: "ಮನೆ" },
+  { key: "children_count", label: "Children Count" },
+  { key: "ward", label: "Ward" },
+  { key: "household", label: "Household" },
+  { key: "member_name", label: "Member" },
+  { key: "dose", label: "Dose" },
+  { key: "follow_up_date", label: "Follow-up" },
+];
+
+const WARD_QUICK_OPTIONS = [
+  "Ward 1",
+  "Ward 2",
+  "Ward 3",
+  "Ward 4",
+  "Ward 5",
+  "Ward 6",
+  "Ward 7",
+  "Ward 8",
 ];
 
 const DOSE_QUICK_OPTIONS = [
@@ -156,6 +180,9 @@ const FOLLOW_UP_QUICK_OPTIONS = [
   "Next Week",
   "Next Month",
 ];
+
+const BARE_NUMBER_PATTERN =
+  /^(?:\d{1,2}|[\u0CE6-\u0CEF]{1,2}|ondu|eradu|mooru|muru|naalku|nalku|aidu|aaru|eelu|entu|ombattu|hattu|one|two|three|four|five|six|seven|eight|nine|ten|ಒಂದು|ಎರಡು|ಮೂರು|ನಾಲ್ಕು|ಐದು|ಆರು|ಏಳು|ಎಂಟು|ಒಂಬತ್ತು|ಹತ್ತು)$/i;
 
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
@@ -193,9 +220,41 @@ function getSpeechRecognitionCtor(): BrowserSpeechRecognitionConstructor | null 
 
 function buildRecordListenSpeech(item: VisitRecordItem): string {
   if (item.needs_review || item.source === "unclear") {
-    return UNCLEAR_SPEECH;
+    return UNCLEAR_SPEECH_TEXT;
   }
   return `${item.household}. ${item.member_name}, ${item.dose}. Follow up ${item.follow_up_date}.`;
+}
+
+function selectEnglishVoice(
+  voices: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice | undefined {
+  const lower = (lang: string) => lang.trim().toLowerCase();
+  return (
+    voices.find(
+      (v) => lower(v.lang) === "en-in" || lower(v.lang).startsWith("en-in")
+    ) ??
+    voices.find((v) => lower(v.lang) === "en-us" || lower(v.lang) === "en-gb") ??
+    voices.find((v) => lower(v.lang).startsWith("en")) ??
+    voices.find((v) => v.default && !lower(v.lang).startsWith("kn")) ??
+    voices.find((v) => !lower(v.lang).startsWith("kn"))
+  );
+}
+
+function isPlaceholderDraft(draft: VisitDraft): boolean {
+  return (
+    draft.household === "Field Household" &&
+    draft.entries.length === 1 &&
+    draft.entries[0]?.dose === "General Checkup"
+  );
+}
+
+function normalizeWardCommand(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+  if (/(?:\b(?:ward|word|board)\b|ವಾರ್ಡ್|ವರ್ಡ್|ವಾಡ್|ನೇ)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return `Ward ${trimmed}`;
 }
 
 export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
@@ -210,8 +269,9 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [lastUnclearBadge, setLastUnclearBadge] = useState<string | null>(null);
 
-  // Two-step confirmation & patch loop state
+  // Two-step confirmation, patch loop & unclear review state
   const [activeDraft, setActiveDraft] = useState<VisitDraft | null>(null);
+  const [reviewingRecordId, setReviewingRecordId] = useState<string | null>(null);
   const [awaitingFieldChoice, setAwaitingFieldChoice] = useState(false);
   const [selectedField, setSelectedField] = useState<EditableField | null>(null);
   const [patchedFields, setPatchedFields] = useState<string[]>([]);
@@ -230,12 +290,22 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
   const lastTouchAtRef = useRef(0);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
   const activeDraftRef = useRef<VisitDraft | null>(null);
+  const reviewingRecordIdRef = useRef<string | null>(null);
+  const selectedFieldRef = useRef<EditableField | null>(null);
   const recordsRef = useRef<VisitRecordItem[]>([]);
   const draftCardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     activeDraftRef.current = activeDraft;
   }, [activeDraft]);
+
+  useEffect(() => {
+    reviewingRecordIdRef.current = reviewingRecordId;
+  }, [reviewingRecordId]);
+
+  useEffect(() => {
+    selectedFieldRef.current = selectedField;
+  }, [selectedField]);
 
   useEffect(() => {
     recordsRef.current = records;
@@ -264,30 +334,25 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
       return;
     }
 
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
     try {
       const synth = window.speechSynthesis;
       synth.cancel();
 
-      const utterance = new SpeechSynthesisUtterance(text);
+      const freshVoices = synth.getVoices();
       const availableVoices =
-        voicesRef.current.length > 0 ? voicesRef.current : synth.getVoices();
+        freshVoices.length > 0 ? freshVoices : voicesRef.current;
 
-      const kannadaVoice = availableVoices.find((voice) =>
-        voice.lang.toLowerCase().startsWith("kn")
-      );
+      const englishVoice = selectEnglishVoice(availableVoices);
+      const utterance = new SpeechSynthesisUtterance(trimmed);
 
-      if (kannadaVoice) {
-        utterance.voice = kannadaVoice;
-        utterance.lang = kannadaVoice.lang;
+      if (englishVoice) {
+        utterance.voice = englishVoice;
+        utterance.lang = englishVoice.lang || "en-IN";
       } else {
-        const genericVoice =
-          availableVoices.find((voice) => voice.default) ?? availableVoices[0];
-        if (genericVoice) {
-          utterance.voice = genericVoice;
-          utterance.lang = genericVoice.lang;
-        } else {
-          utterance.lang = "kn-IN";
-        }
+        utterance.lang = "en-IN";
       }
 
       utterance.rate = 0.95;
@@ -329,7 +394,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     }
   }, []);
 
-  // Pre-seed Hubli households ONLY on first visit when STORAGE_KEY === null,
+  // Pre-seed sample households ONLY on first visit when STORAGE_KEY === null,
   // load speech voices, check SpeechRecognition support, and request mic access.
   useEffect(() => {
     setSpeechSupported(getSpeechRecognitionCtor() !== null);
@@ -337,7 +402,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
       if (raw === null) {
-        const seeded = PRE_SEEDED_HUBLI_RECORDS.map((item) => ({ ...item }));
+        const seeded = PRE_SEEDED_RECORDS.map((item) => ({ ...item }));
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded));
         recordsRef.current = seeded;
         setRecords(seeded);
@@ -389,14 +454,14 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     return () => window.clearInterval(timer);
   }, [isRecording]);
 
-  // Scroll Draft Confirmation Card into view when a new draft opens
+  // Scroll Draft Confirmation Card into view when a new draft or review opens
   useEffect(() => {
     if (activeDraft && draftCardRef.current) {
       draftCardRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [activeDraft]);
+  }, [activeDraft, reviewingRecordId]);
 
-  const handleDinaHelu = useCallback(() => {
+  const handleDaySummary = useCallback(() => {
     const summarySpeech = buildDaySummarySpeech(recordsRef.current);
     setErrorMessage(null);
     setLastUnclearBadge(null);
@@ -404,15 +469,16 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     speak(summarySpeech);
   }, [speak]);
 
-  const triggerKelisuttilla = useCallback(
-    async (transcriptionNote?: string) => {
+  const triggerAudioUnclear = useCallback(
+    async (transcriptionNote?: string, rawSpokenNote?: string) => {
       setIsProcessing(true);
       setErrorMessage(null);
-      setLastUnclearBadge("Kelisuttilla");
+      setLastUnclearBadge("Audio Unclear");
 
-      let speech = UNCLEAR_SPEECH;
+      let resolvedSpeech = UNCLEAR_SPEECH_TEXT;
       let resolvedNote =
-        transcriptionNote?.trim() || "Kelisuttilla — audio saved for review";
+        transcriptionNote?.trim() || "Audio unclear — saved for review";
+      let resolvedRaw = rawSpokenNote?.trim() || undefined;
 
       try {
         const response = await fetch("/api/process-audio", {
@@ -420,19 +486,24 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             mode: "unclear",
-            ...(transcriptionNote ? { browserTranscript: transcriptionNote } : {}),
+            ...(rawSpokenNote || transcriptionNote
+              ? { browserTranscript: rawSpokenNote || transcriptionNote }
+              : {}),
           }),
         });
         if (response.ok) {
           const payload = (await response.json()) as ProcessAudioUnclearResponse;
           if (payload.speech) {
-            speech = payload.speech;
+            resolvedSpeech = payload.speech;
           }
           if (payload.badge) {
             setLastUnclearBadge(payload.badge);
           }
           if (payload.transcription) {
             resolvedNote = payload.transcription;
+          }
+          if (payload.rawTranscription) {
+            resolvedRaw = payload.rawTranscription;
           }
         }
       } catch {
@@ -441,16 +512,20 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         setIsProcessing(false);
       }
 
-      const unclearRecord = createUnclearVisitRecord(resolvedNote);
+      const unclearRecord = createUnclearVisitRecord(resolvedNote, resolvedRaw);
       persistRecords([unclearRecord, ...recordsRef.current]);
-      setStatusBanner(`Kelisuttilla — ${speech}`);
-      speak(speech);
+      setStatusBanner(resolvedSpeech);
+      speak(resolvedSpeech);
     },
     [persistRecords, speak]
   );
 
   const openDraftForConfirmation = useCallback(
-    (draft: VisitDraft) => {
+    (draft: VisitDraft, options?: { preserveReview?: boolean }) => {
+      if (!options?.preserveReview) {
+        reviewingRecordIdRef.current = null;
+        setReviewingRecordId(null);
+      }
       setActiveDraft(draft);
       setAwaitingFieldChoice(false);
       setSelectedField(null);
@@ -466,18 +541,59 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     [speak]
   );
 
+  const handleStartReview = useCallback(
+    (record: VisitRecordItem) => {
+      const reviewDraft = unclearRecordToDraft(record);
+      reviewingRecordIdRef.current = record.id;
+      setReviewingRecordId(record.id);
+      setActiveDraft(reviewDraft);
+      setAwaitingFieldChoice(true);
+      setSelectedField(null);
+      setPatchedFields([]);
+      setFieldEditInput("");
+      setLastUnclearBadge(null);
+      setErrorMessage(null);
+      setStatusBanner(REVIEW_OPEN_SPEECH_TEXT);
+      speak(REVIEW_OPEN_SPEECH_TEXT);
+    },
+    [speak]
+  );
+
+  const handleCancelReview = useCallback(() => {
+    reviewingRecordIdRef.current = null;
+    setReviewingRecordId(null);
+    setActiveDraft(null);
+    setAwaitingFieldChoice(false);
+    setSelectedField(null);
+    setPatchedFields([]);
+    setFieldEditInput("");
+    setStatusBanner("Review cancelled.");
+  }, []);
+
   const commitActiveDraft = useCallback(
     (draftToCommit?: VisitDraft) => {
       const target = draftToCommit ?? activeDraftRef.current;
       if (!target) return;
 
       const rows = draftToVisitRecords(target);
-      const nextRecords = [...rows, ...recordsRef.current];
+      const activeReviewId = reviewingRecordIdRef.current;
+
+      const nextRecords = activeReviewId
+        ? recordsRef.current.flatMap((rec) =>
+            rec.id === activeReviewId ? rows : [rec]
+          )
+        : [...rows, ...recordsRef.current];
+
       persistRecords(nextRecords);
 
       const nextHouseCount = countUniqueHouseholds(nextRecords);
-      const savedSpeech = formatKannadaHouseCountSpeech(nextHouseCount);
+      const houseSpeech = formatHouseCountSpeech(nextHouseCount);
+      const finalSpeech = activeReviewId
+        ? `Review resolved. ${houseSpeech}`
+        : houseSpeech;
 
+      reviewingRecordIdRef.current = null;
+      setReviewingRecordId(null);
       setActiveDraft(null);
       setAwaitingFieldChoice(false);
       setSelectedField(null);
@@ -485,8 +601,8 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
       setFieldEditInput("");
       setLastUnclearBadge(null);
       setErrorMessage(null);
-      setStatusBanner(savedSpeech);
-      speak(savedSpeech);
+      setStatusBanner(finalSpeech);
+      speak(finalSpeech);
     },
     [persistRecords, speak]
   );
@@ -497,8 +613,10 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     setSelectedField(null);
     setFieldEditInput("");
     setErrorMessage(null);
-    setStatusBanner(`${FIELD_CHOICE_SPEECH} (Select a field or speak a correction)`);
-    speak(FIELD_CHOICE_SPEECH);
+    setStatusBanner(
+      `${FIELD_CHOICE_TEXT} Select a field chip or speak a correction.`
+    );
+    speak(FIELD_CHOICE_TEXT);
   }, [speak]);
 
   const applyPatchToDraft = useCallback(
@@ -570,9 +688,9 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         if (!patchResult.matched) {
           setAwaitingFieldChoice(true);
           setStatusBanner(
-            `Could not match field update from "${trimmed || "audio"}". ${FIELD_CHOICE_SPEECH}`
+            `Could not match field update from "${trimmed || "audio"}". ${FIELD_CHOICE_TEXT}`
           );
-          speak(FIELD_CHOICE_SPEECH);
+          speak(FIELD_CHOICE_TEXT);
           return;
         }
 
@@ -595,14 +713,18 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
   );
 
   const submitVisitTranscription = useCallback(
-    async (options: { audioBlob?: Blob | null; browserTranscript?: string }) => {
+    async (options: {
+      audioBlob?: Blob | null;
+      browserTranscript?: string;
+      preserveReview?: boolean;
+    }) => {
       const audioBlob = options.audioBlob ?? null;
       const browserTranscript = (options.browserTranscript ?? "").trim();
 
       setIsProcessing(true);
       setErrorMessage(null);
       setLastUnclearBadge(null);
-      setStatusBanner("Processing Kannada visit... • ಧ್ವನಿ ಸಂಸ್ಕರಿಸಲಾಗುತ್ತಿದೆ...");
+      setStatusBanner("Processing voice note...");
 
       try {
         let payload: ProcessAudioResponse | null = null;
@@ -626,24 +748,28 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           }
           payload = (await response.json()) as ProcessAudioResponse;
         } catch {
-          // Offline local-first fallback: parse locally without failing!
+          // Offline local-first fallback: parse & translate locally without failing!
           const fallbackTranscript = browserTranscript || DEMO_VISIT_TRANSCRIPT;
-          const fallbackSource = browserTranscript ? "speech-recognition" : "demo";
+          const fallbackSource = browserTranscript
+            ? "speech-recognition"
+            : "demo";
           const localParsed = parseVisitTranscript(fallbackTranscript, {
             source: fallbackSource,
           });
           if (localParsed.status === "unclear") {
             payload = {
               status: "unclear",
-              badge: "Kelisuttilla",
-              speech: UNCLEAR_SPEECH,
+              badge: "Audio Unclear",
+              speech: UNCLEAR_SPEECH_TEXT,
               reason: localParsed.reason,
-              transcription: fallbackTranscript,
+              transcription: "Audio unclear — saved for review",
+              rawTranscription: fallbackTranscript,
             };
           } else {
             payload = {
               status: "ok",
-              transcription: fallbackTranscript,
+              transcription: localParsed.draft.transcription,
+              rawTranscription: localParsed.draft.rawTranscription,
               draft: localParsed.draft,
               source: fallbackSource,
             };
@@ -655,26 +781,53 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         }
 
         if (payload.status === "unclear") {
+          if (options.preserveReview) {
+            setStatusBanner(
+              `Speech unclear while reviewing. ${REVIEW_OPEN_SPEECH_TEXT}`
+            );
+            speak(REVIEW_OPEN_SPEECH_TEXT);
+            return;
+          }
           setIsProcessing(false);
-          await triggerKelisuttilla(
-            payload.transcription || browserTranscript || undefined
+          await triggerAudioUnclear(
+            payload.transcription || "Audio unclear — saved for review",
+            payload.rawTranscription || browserTranscript || undefined
           );
           return;
         }
 
         if (payload.status === "ok" && "draft" in payload) {
-          openDraftForConfirmation(payload.draft);
+          const existingDraft = activeDraftRef.current;
+          const draft: VisitDraft = {
+            ...payload.draft,
+            ...(options.preserveReview && existingDraft
+              ? {
+                  visitId: existingDraft.visitId,
+                  date: existingDraft.date,
+                }
+              : {}),
+            transcription: payload.draft.transcription || payload.transcription,
+            ...(payload.draft.rawTranscription || payload.rawTranscription
+              ? {
+                  rawTranscription:
+                    payload.draft.rawTranscription ?? payload.rawTranscription,
+                }
+              : {}),
+          };
+          openDraftForConfirmation(draft, {
+            preserveReview: options.preserveReview,
+          });
         }
       } catch {
         setErrorMessage(
-          "Could not process voice note. Please use Demo or Kelisuttilla."
+          "Could not process voice note. Please use Demo or Couldn't Hear."
         );
         setStatusBanner(null);
       } finally {
         setIsProcessing(false);
       }
     },
-    [openDraftForConfirmation, triggerKelisuttilla]
+    [openDraftForConfirmation, speak, triggerAudioUnclear]
   );
 
   const processCapturedVoice = useCallback(
@@ -685,36 +838,96 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     ) => {
       const cleaned = transcript.trim();
       const currentDraft = activeDraftRef.current;
+      const isReviewing = reviewingRecordIdRef.current !== null;
 
-      // Active draft confirmation / patch loop takes precedence
+      // Active draft confirmation / patch / review loop takes precedence
       if (currentDraft) {
         if (cleaned) {
           if (isConfirmCommand(cleaned)) {
             commitActiveDraft(currentDraft);
             return;
           }
+
+          // If Ward chip is open and user speaks a bare number like "6" or "six"
+          const effectiveCommand =
+            selectedFieldRef.current === "ward" &&
+            BARE_NUMBER_PATTERN.test(cleaned)
+              ? normalizeWardCommand(cleaned)
+              : cleaned;
+
+          const directPatch = patchField(currentDraft, effectiveCommand);
+
+          // During unclear-audio review, check parseVisitTranscript when the draft
+          // is still placeholder-like OR when full visit terms are spoken and
+          // patchField didn't match (or both household + treatment are present).
+          if (isReviewing) {
+            const reparsed = parseVisitTranscript(cleaned, {
+              source: "speech-recognition",
+              visitId: currentDraft.visitId,
+              date: currentDraft.date,
+            });
+
+            if (reparsed.status === "ok") {
+              const hasRichHousehold =
+                reparsed.draft.household !== "Field Household";
+              const hasRealTreatment = reparsed.draft.entries.some(
+                (entry) => entry.dose !== "General Checkup"
+              );
+              const shouldReplaceFromReparse =
+                (isPlaceholderDraft(currentDraft) &&
+                  (hasRichHousehold || hasRealTreatment)) ||
+                (!directPatch.matched && (hasRichHousehold || hasRealTreatment)) ||
+                (hasRichHousehold && hasRealTreatment);
+
+              if (shouldReplaceFromReparse) {
+                await submitVisitTranscription({
+                  audioBlob,
+                  browserTranscript: cleaned,
+                  preserveReview: true,
+                });
+                return;
+              }
+            }
+          }
+
+          // Check patchField BEFORE isRejectCommand so phrases like
+          // "change children to 3" or "word 6" apply directly instead of prompting.
+          if (directPatch.matched) {
+            await applyPatchToDraft(currentDraft, effectiveCommand, audioBlob);
+            return;
+          }
           if (isRejectCommand(cleaned)) {
             triggerRejectDraft();
             return;
           }
-          await applyPatchToDraft(currentDraft, cleaned, audioBlob);
+          await applyPatchToDraft(currentDraft, effectiveCommand, audioBlob);
           return;
         }
 
         if (hasGeminiKey && audioBlob && audioBlob.size > 64) {
-          await applyPatchToDraft(currentDraft, "", audioBlob);
+          if (isReviewing && isPlaceholderDraft(currentDraft)) {
+            await submitVisitTranscription({
+              audioBlob,
+              browserTranscript: "",
+              preserveReview: true,
+            });
+          } else {
+            await applyPatchToDraft(currentDraft, "", audioBlob);
+          }
           return;
         }
 
         setStatusBanner(
-          "Voice command not heard. Tap Houdhu, Illa, or a correction pill."
+          isReviewing
+            ? "Voice not heard. Hold mic to re-speak or edit the fields below."
+            : "Voice command not heard. Tap Confirm & Save, No, Edit, or a quick change."
         );
         return;
       }
 
-      // Idle spoken command: "Dina helu"
+      // Idle spoken command: "Day Summary"
       if (cleaned && isSummaryCommand(cleaned)) {
-        handleDinaHelu();
+        handleDaySummary();
         return;
       }
 
@@ -729,23 +942,23 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
 
       // Unclear / empty speech when keyless
       if (speechError === "no-speech" || speechError === "audio-capture") {
-        await triggerKelisuttilla("Kelisuttilla — unclear or quiet microphone audio");
+        await triggerAudioUnclear("Audio unclear — quiet or unrecognized speech");
         return;
       }
 
       setStatusBanner(
         hasGeminiKey
-          ? "No speech captured — hold longer or tap Demo / Kelisuttilla."
+          ? "No speech captured — hold longer or tap Demo / Couldn't Hear."
           : "AI transcription not configured — use Demo or speak clearly in Chrome."
       );
     },
     [
       applyPatchToDraft,
       commitActiveDraft,
-      handleDinaHelu,
+      handleDaySummary,
       hasGeminiKey,
       submitVisitTranscription,
-      triggerKelisuttilla,
+      triggerAudioUnclear,
       triggerRejectDraft,
     ]
   );
@@ -791,7 +1004,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         resolve();
       };
       speechEndResolverRef.current = finish;
-      window.setTimeout(finish, 350);
+      window.setTimeout(finish, 700);
       try {
         recognition.stop();
       } catch {
@@ -851,7 +1064,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
 
     if (!stream && !SpeechCtor) {
       setErrorMessage(
-        "Microphone permission is blocked or unavailable. Use Demo (Polio + Iron) or Kelisuttilla below."
+        "Microphone permission is blocked or unavailable. Use Demo (Polio + Iron) or Couldn't Hear below."
       );
       return;
     }
@@ -961,9 +1174,9 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     void submitVisitTranscription({ audioBlob: null, browserTranscript: "" });
   };
 
-  const handleKelisuttillaButton = () => {
+  const handleCouldntHearButton = () => {
     if (isProcessing || isRecording) return;
-    void triggerKelisuttilla();
+    void triggerAudioUnclear();
   };
 
   const handleSelectFieldChip = (field: EditableField) => {
@@ -971,6 +1184,11 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     setSelectedField(field);
     if (field === "children_count") {
       setFieldEditInput(String(activeDraft.children_count));
+    } else if (field === "ward") {
+      const wardMatch = activeDraft.household.match(/Ward\s+([A-Za-z0-9]+)/i);
+      setFieldEditInput(wardMatch ? `Ward ${wardMatch[1]}` : "");
+    } else if (field === "member_name") {
+      setFieldEditInput(activeDraft.member_name);
     } else if (field === "dose") {
       setFieldEditInput(activeDraft.entries[0]?.dose ?? "");
     } else if (field === "follow_up_date") {
@@ -988,7 +1206,11 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
 
     let command = raw;
     if (selectedField === "children_count") {
-      command = `makkalu ${raw}`;
+      command = `children ${raw}`;
+    } else if (selectedField === "ward") {
+      command = normalizeWardCommand(raw);
+    } else if (selectedField === "member_name") {
+      command = `member name: ${raw}`;
     } else if (selectedField === "dose") {
       command = `dose: ${raw}`;
     } else if (selectedField === "follow_up_date") {
@@ -1001,19 +1223,23 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
   };
 
   const handleResetPreSeeded = () => {
-    const fresh = PRE_SEEDED_HUBLI_RECORDS.map((item) => ({ ...item }));
+    const fresh = PRE_SEEDED_RECORDS.map((item) => ({ ...item }));
     persistRecords(fresh);
+    reviewingRecordIdRef.current = null;
+    setReviewingRecordId(null);
     setActiveDraft(null);
     setAwaitingFieldChoice(false);
     setSelectedField(null);
     setPatchedFields([]);
     setLastUnclearBadge(null);
     setErrorMessage(null);
-    setStatusBanner("Reset to 6 Hubli households • 6 ಹುಬ್ಬಳ್ಳಿ ಮನೆಗಳು");
+    setStatusBanner("Reset to 6 sample households.");
   };
 
   const handleClearAll = () => {
     persistRecords([]);
+    reviewingRecordIdRef.current = null;
+    setReviewingRecordId(null);
     setActiveDraft(null);
     setAwaitingFieldChoice(false);
     setSelectedField(null);
@@ -1024,6 +1250,14 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
   };
 
   const handleDeleteRecord = (id: string) => {
+    if (reviewingRecordIdRef.current === id) {
+      reviewingRecordIdRef.current = null;
+      setReviewingRecordId(null);
+      setActiveDraft(null);
+      setAwaitingFieldChoice(false);
+      setSelectedField(null);
+      setPatchedFields([]);
+    }
     persistRecords(records.filter((item) => item.id !== id));
   };
 
@@ -1033,34 +1267,31 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "ashavaani-hubli-records.csv";
+    link.download = "ashavaani-records.csv";
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatusBanner(`Exported ${records.length} row(s) to ashavaani-hubli-records.csv`);
+    setStatusBanner(`Exported ${records.length} row(s) to ashavaani-records.csv`);
   };
+
+  const isReviewMode = reviewingRecordId !== null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Greeting Bar with Clickable TTS Replay */}
+      {/* Greeting Bar with Pure English TTS Replay */}
       <section
-        aria-label="Kannada Voice Greeting"
+        aria-label="Voice Greeting"
         className="border-b border-slate-200 bg-white px-4 py-3"
       >
         <div className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5">
-          <div className="min-w-0">
-            <p className="text-sm font-extrabold text-slate-950 leading-snug">
-              {GREETING_TEXT}
-            </p>
-            <p className="mt-0.5 text-xs font-semibold text-emerald-900">
-              ನಮಸ್ಕಾರ. ಯಾವ ಮನೆಯಿಂದ ಬರುತ್ತಿದ್ದೀರಾ?
-            </p>
-          </div>
+          <p className="min-w-0 text-sm font-extrabold leading-snug text-slate-950">
+            {GREETING_TEXT}
+          </p>
           <button
             type="button"
             onClick={() => speak(GREETING_TEXT)}
-            aria-label="Replay Kannada greeting"
+            aria-label="Replay voice greeting"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-emerald-800 active:scale-95"
           >
             <Volume2 className="h-4 w-4" aria-hidden="true" />
@@ -1070,9 +1301,9 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
 
         {/* Status Indicators Strip */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-1 text-[11px] font-extrabold text-slate-900">
-            <WifiOff className="h-3 w-3 text-slate-700" aria-hidden="true" />
-            Offline - aamele kalsona
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-1 text-[11px] font-extrabold text-slate-900">
+            <WifiOff className="h-3 w-3 shrink-0 text-slate-700" aria-hidden="true" />
+            <span>Offline • Sync Later</span>
           </span>
 
           <span className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-950">
@@ -1083,7 +1314,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           {pendingReviewCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-100 px-2.5 py-1 text-[11px] font-extrabold text-amber-950">
               <AlertCircle className="h-3 w-3 text-amber-800" aria-hidden="true" />
-              {pendingReviewCount} Kelisuttilla
+              <span>{pendingReviewCount} Audio Unclear</span>
             </span>
           )}
 
@@ -1105,33 +1336,60 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         aria-label="Saved Records and Draft Review"
         className="flex-1 space-y-3 overflow-y-auto px-4 py-3.5"
       >
-        {/* Two-Step Draft Confirmation Card (never blind auto-save) */}
+        {/* Two-Step Draft Confirmation / Unclear Audio Review Card */}
         {activeDraft && (
           <article
             ref={draftCardRef}
             aria-label="Draft Visit Confirmation"
-            className="space-y-3 rounded-2xl border-2 border-emerald-700 bg-white p-4 shadow-md ring-4 ring-emerald-100"
+            className={`space-y-3 rounded-2xl border-2 bg-white p-4 shadow-md ring-4 ${
+              isReviewMode
+                ? "border-amber-500 ring-amber-100"
+                : "border-emerald-700 ring-emerald-100"
+            }`}
           >
-            <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
-              <div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-700 px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide text-white">
-                  Draft Review • ಪರಿಶೀಲಿಸಿ
+            <div className="space-y-2 border-b border-slate-200 pb-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide ${
+                    isReviewMode
+                      ? "bg-amber-400 text-slate-950"
+                      : "bg-emerald-700 text-white"
+                  }`}
+                >
+                  {isReviewMode
+                    ? "Reviewing Unclear Audio • Needs Review"
+                    : "Draft Review"}
                 </span>
-                <h2 className="mt-1.5 text-base font-extrabold text-slate-950">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isReviewMode && (
+                    <button
+                      type="button"
+                      onClick={handleCancelReview}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-extrabold text-slate-800 transition hover:bg-slate-100 active:scale-95"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Cancel Review</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => speak(buildDraftReadbackSpeech(activeDraft))}
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-extrabold text-slate-900 transition hover:bg-emerald-50 active:scale-95"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    <span>Read Back</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <h2 className="text-base font-extrabold leading-snug text-slate-950">
                   {activeDraft.household}
                 </h2>
                 <p className="text-xs font-semibold text-slate-600">
                   {activeDraft.date} • Source: {activeDraft.source}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => speak(buildDraftReadbackSpeech(activeDraft))}
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-extrabold text-slate-900 transition hover:bg-emerald-50 active:scale-95"
-              >
-                <Volume2 className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                Read Back
-              </button>
             </div>
 
             {/* Structured Draft Fields */}
@@ -1148,7 +1406,8 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                   Children Count
                 </p>
                 <p className="mt-0.5 text-base font-extrabold text-slate-950">
-                  {activeDraft.children_count} makkalu
+                  {activeDraft.children_count}{" "}
+                  {activeDraft.children_count === 1 ? "child" : "children"}
                 </p>
               </div>
 
@@ -1174,7 +1433,8 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 <div
                   key={`draft-entry-${idx}`}
                   className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-2.5 text-xs ${
-                    patchedFields.includes("dose")
+                    patchedFields.includes("dose") ||
+                    patchedFields.includes("member_name")
                       ? "border-emerald-500 bg-emerald-50"
                       : "border-slate-200 bg-slate-50"
                   }`}
@@ -1196,15 +1456,24 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
 
             {patchedFields.length > 0 && (
               <p className="rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-extrabold text-emerald-900">
-                Patched field(s): {patchedFields.join(", ")}
+                Updated field(s): {patchedFields.join(", ")}
               </p>
             )}
 
-            <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium italic text-slate-800">
-              &ldquo;{activeDraft.transcription}&rdquo;
-            </p>
+            {/* Primary English Translation + Optional Heard (Kannada) */}
+            <div className="space-y-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+              <p className="font-semibold text-slate-900">
+                &ldquo;{activeDraft.transcription}&rdquo;
+              </p>
+              {activeDraft.rawTranscription &&
+                activeDraft.rawTranscription !== activeDraft.transcription && (
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Heard (Kannada): {activeDraft.rawTranscription}
+                  </p>
+                )}
+            </div>
 
-            {/* Primary Draft Confirmation Buttons: Houdhu / Save maadi & Illa */}
+            {/* Primary Draft Confirmation Buttons */}
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -1212,8 +1481,10 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 disabled={isProcessing}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-800 active:scale-[0.98] disabled:opacity-50"
               >
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                <span>Houdhu • Save maadi</span>
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {isReviewMode ? "Confirm & Resolve" : "Confirm & Save"}
+                </span>
               </button>
 
               <button
@@ -1222,8 +1493,8 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 disabled={isProcessing}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 border-amber-500 bg-amber-100 px-3 py-3 text-sm font-extrabold text-slate-950 transition hover:bg-amber-200 active:scale-[0.98] disabled:opacity-50"
               >
-                <XCircle className="h-4 w-4 text-amber-900" aria-hidden="true" />
-                <span>Illa</span>
+                <XCircle className="h-4 w-4 shrink-0 text-amber-900" aria-hidden="true" />
+                <span>No, Edit</span>
               </button>
             </div>
 
@@ -1235,13 +1506,11 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                   : "border-slate-200 bg-slate-50"
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-extrabold text-slate-950">
-                  {awaitingFieldChoice
-                    ? "Yaava maahiti badalayisabeku? (Choose field or speak):"
-                    : "Quick correction (or tap Illa / hold mic):"}
-                </p>
-              </div>
+              <p className="text-xs font-extrabold text-slate-950">
+                {awaitingFieldChoice
+                  ? FIELD_CHOICE_TEXT
+                  : "Quick edit or voice correction:"}
+              </p>
 
               {/* Editable Field Chips */}
               <div className="flex flex-wrap gap-1.5">
@@ -1267,18 +1536,18 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 })}
               </div>
 
-              {/* Required Quick Correction Pill */}
+              {/* Quick Correction Pill */}
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                 <button
                   type="button"
                   onClick={() =>
-                    void applyPatchToDraft(activeDraft, QUICK_CORRECTION_PILL)
+                    void applyPatchToDraft(activeDraft, QUICK_CORRECTION_COMMAND)
                   }
                   disabled={isProcessing}
                   className="inline-flex items-center gap-1.5 rounded-full border border-emerald-700 bg-emerald-100 px-3 py-1.5 text-xs font-extrabold text-emerald-950 transition hover:bg-emerald-200 active:scale-95 disabled:opacity-50"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-emerald-800" aria-hidden="true" />
-                  <span>{QUICK_CORRECTION_PILL}</span>
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-800" aria-hidden="true" />
+                  <span>Change children to 3</span>
                 </button>
               </div>
 
@@ -1295,11 +1564,28 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                           key={num}
                           type="button"
                           onClick={() =>
-                            void applyPatchToDraft(activeDraft, `makkalu ${num}`)
+                            void applyPatchToDraft(activeDraft, `children ${num}`)
                           }
                           className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-extrabold text-slate-900 hover:bg-emerald-100"
                         >
                           {num}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedField === "ward" && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {WARD_QUICK_OPTIONS.map((wardOption) => (
+                        <button
+                          key={wardOption}
+                          type="button"
+                          onClick={() =>
+                            void applyPatchToDraft(activeDraft, wardOption)
+                          }
+                          className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-900 hover:bg-emerald-100"
+                        >
+                          {wardOption}
                         </button>
                       ))}
                     </div>
@@ -1350,7 +1636,13 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                       type="text"
                       value={fieldEditInput}
                       onChange={(e) => setFieldEditInput(e.target.value)}
-                      placeholder={`Update ${selectedField}...`}
+                      placeholder={
+                        selectedField === "ward"
+                          ? "Enter ward number (e.g. Ward 6)..."
+                          : selectedField === "member_name"
+                            ? "Enter member name..."
+                            : `Update ${selectedField}...`
+                      }
                       className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-950 focus:border-emerald-700 focus:bg-white focus:outline-none"
                     />
                     <button
@@ -1371,16 +1663,16 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         {lastUnclearBadge && (
           <div
             role="status"
-            className="flex items-center justify-between gap-2 rounded-xl border-2 border-amber-400 bg-amber-100 px-3.5 py-2.5 text-xs font-extrabold text-slate-950"
+            className="flex items-center justify-between gap-2 rounded-xl border-2 border-amber-400 bg-amber-100 px-3.5 py-2.5 text-xs text-slate-950"
           >
             <div className="flex items-center gap-2">
               <AlertCircle
                 className="h-4 w-4 shrink-0 text-amber-800"
                 aria-hidden="true"
               />
-              <span>{UNCLEAR_SPEECH}</span>
+              <span className="font-extrabold">{UNCLEAR_SPEECH_TEXT}</span>
             </div>
-            <span className="rounded-full bg-amber-900 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+            <span className="shrink-0 rounded-full bg-amber-900 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
               {lastUnclearBadge}
             </span>
           </div>
@@ -1409,7 +1701,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           </div>
         )}
 
-        {/* Ledger Header & Actions: Dina helu, Export CSV, Reset (6), Clear */}
+        {/* Ledger Header & Actions: Day Summary, Export CSV, Reset (6), Clear */}
         <div className="space-y-2 pt-1">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1417,9 +1709,8 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 className="h-5 w-5 text-emerald-700"
                 aria-hidden="true"
               />
-              <h2 className="text-base font-extrabold text-slate-950 leading-tight">
-                Saved Records{" "}
-                <span className="font-bold text-emerald-800">• ದಾಖಲೆಗಳು</span>
+              <h2 className="text-base font-extrabold leading-tight text-slate-950">
+                Saved Records
               </h2>
               <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-extrabold text-emerald-900">
                 {records.length}
@@ -1430,17 +1721,17 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={handleDinaHelu}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-700 px-3 py-1.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-emerald-800 active:scale-95"
+              onClick={handleDaySummary}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-700 px-3 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-emerald-800 active:scale-95"
             >
-              <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Dina helu</span>
+              <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Day Summary</span>
             </button>
 
             <button
               type="button"
               onClick={handleExportCsv}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 shadow-xs transition hover:bg-slate-100 active:scale-95"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-400 bg-white px-3 py-2 text-xs font-extrabold text-slate-900 shadow-xs transition hover:bg-slate-100 active:scale-95"
             >
               <Download className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
               <span>Export CSV</span>
@@ -1449,7 +1740,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
             <button
               type="button"
               onClick={handleResetPreSeeded}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 transition hover:bg-slate-100 active:scale-95"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-800 transition hover:bg-slate-100 active:scale-95"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Reset (6)</span>
@@ -1459,7 +1750,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
               <button
                 type="button"
                 onClick={handleClearAll}
-                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 transition hover:bg-rose-50 hover:text-rose-800 active:scale-95"
+                className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-rose-50 hover:text-rose-800 active:scale-95"
               >
                 Clear
               </button>
@@ -1467,7 +1758,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           </div>
         </div>
 
-        {/* Ledger Cards (7-Column Schema + needs_review/Kelisuttilla + Listen + Delete) */}
+        {/* Ledger Cards (7-Column Schema + Review & Resolve + Listen + Delete) */}
         {records.length === 0 ? (
           <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-5 py-8 text-center">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-800">
@@ -1476,31 +1767,31 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
             <h3 className="text-base font-extrabold text-slate-900">
               No saved records yet
             </h3>
-            <p className="mt-0.5 text-xs font-semibold text-emerald-800">
-              ಇನ್ನೂ ಯಾವುದೇ ದಾಖಲೆಗಳಿಲ್ಲ
-            </p>
             <p className="mt-2 text-sm leading-relaxed text-slate-600">
               Hold the mic to speak in Kannada, tap Demo (Polio + Iron), or tap
-              Reset (6) to load sample Hubli households.
+              Reset (6) to load sample households.
             </p>
           </div>
         ) : (
           <ul className="space-y-3 pb-2">
             {records.map((item) => {
               const isUnclear = item.needs_review || item.source === "unclear";
+              const isBeingReviewed = reviewingRecordId === item.id;
               return (
                 <li
                   key={item.id}
                   className={`rounded-2xl border-2 bg-white p-3.5 shadow-xs ${
-                    isUnclear
-                      ? "border-amber-400 bg-amber-50/40"
-                      : "border-slate-200"
+                    isBeingReviewed
+                      ? "border-amber-600 bg-amber-50/80 ring-2 ring-amber-300"
+                      : isUnclear
+                        ? "border-amber-400 bg-amber-50/40"
+                        : "border-slate-200"
                   }`}
                 >
-                  {/* Card Top Row: Date, Household, Badges, Listen, Delete */}
-                  <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-slate-200 pb-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                  {/* Card Top Row: Date, Badges, Listen, Delete + Full-width Household */}
+                  <div className="mb-2.5 space-y-1.5 border-b border-slate-200 pb-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                         <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-extrabold text-slate-900">
                           {item.date}
                         </span>
@@ -1509,7 +1800,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                         </span>
                         {isUnclear ? (
                           <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[11px] font-extrabold text-slate-950">
-                            Kelisuttilla • needs_review
+                            Audio Unclear
                           </span>
                         ) : (
                           <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-extrabold text-emerald-900">
@@ -1517,33 +1808,47 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                           </span>
                         )}
                       </div>
-                      <p className="mt-1 flex items-center gap-1 text-sm font-extrabold text-slate-950">
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => speak(buildRecordListenSpeech(item))}
+                          aria-label={`Listen to ${item.household}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-xs font-extrabold text-slate-900 transition hover:bg-emerald-50 hover:text-emerald-900 active:scale-95"
+                        >
+                          <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Listen</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRecord(item.id)}
+                          aria-label={`Delete ${item.household}`}
+                          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-rose-50 hover:text-rose-700 active:scale-95"
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="flex min-w-0 items-center gap-1 text-sm font-extrabold text-slate-950">
                         <Home
                           className="h-3.5 w-3.5 shrink-0 text-emerald-700"
                           aria-hidden="true"
                         />
                         <span className="truncate">{item.household}</span>
                       </p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => speak(buildRecordListenSpeech(item))}
-                        aria-label={`Listen to ${item.household}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-xs font-extrabold text-slate-900 transition hover:bg-emerald-50 hover:text-emerald-900 active:scale-95"
-                      >
-                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Listen</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteRecord(item.id)}
-                        aria-label={`Delete ${item.household}`}
-                        className="rounded-lg p-1.5 text-slate-500 transition hover:bg-rose-50 hover:text-rose-700 active:scale-95"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </button>
+                      {isUnclear && (
+                        <button
+                          type="button"
+                          onClick={() => handleStartReview(item)}
+                          disabled={isProcessing || isRecording}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-600 bg-amber-300 px-2.5 py-1 text-xs font-extrabold text-slate-950 shadow-xs transition hover:bg-amber-400 active:scale-95 disabled:opacity-50"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Review &amp; Resolve</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1604,16 +1909,25 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                       <div>
                         <p className="font-bold text-slate-500">Children</p>
                         <p className="font-extrabold text-slate-900">
-                          {item.children_count} makkalu
+                          {item.children_count}{" "}
+                          {item.children_count === 1 ? "child" : "children"}
                         </p>
                       </div>
                     )}
                   </div>
 
-                  {/* Transcript Preview */}
-                  <p className="mt-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium italic text-slate-700">
-                    &ldquo;{item.transcription}&rdquo;
-                  </p>
+                  {/* Primary English Translation + Optional Heard (Kannada) */}
+                  <div className="mt-2 space-y-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
+                    <p className="font-semibold text-slate-800">
+                      &ldquo;{item.transcription}&rdquo;
+                    </p>
+                    {item.rawTranscription &&
+                      item.rawTranscription !== item.transcription && (
+                        <p className="text-[11px] font-medium text-slate-500">
+                          Heard (Kannada): {item.rawTranscription}
+                        </p>
+                      )}
+                  </div>
                 </li>
               );
             })}
@@ -1621,7 +1935,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
         )}
       </section>
 
-      {/* Bottom Sticky Thumb-Friendly Hold-to-Talk + Demo + Kelisuttilla Dock */}
+      {/* Bottom Sticky Thumb-Friendly Hold-to-Talk + Demo + Couldn't Hear Dock */}
       <footer className="sticky bottom-0 z-20 border-t-2 border-slate-200 bg-white px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-6px_20px_rgba(15,23,42,0.08)]">
         {/* Live Recording Waveform & Live Transcript Strip */}
         <div className="mb-2.5 flex min-h-7 flex-col items-center justify-center gap-1">
@@ -1654,14 +1968,16 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
                 aria-hidden="true"
               />
               <span className="text-xs font-extrabold text-emerald-900">
-                Processing Kannada voice... • ಸಂಸ್ಕರಿಸಲಾಗುತ್ತಿದೆ...
+                Processing voice note...
               </span>
             </div>
           ) : (
             <p className="text-center text-xs font-extrabold text-slate-900">
-              {activeDraft
-                ? "Hold mic: say Houdhu, Illa, or Badalayisi..."
-                : "Hold to Talk • ಮಾತನಾಡಲು ಹಿಡಿದುಕೊಳ್ಳಿ"}{" "}
+              {isReviewMode
+                ? "Hold mic: re-speak visit or say Yes to resolve"
+                : activeDraft
+                  ? 'Hold mic: say "Yes", "No", or a correction'
+                  : "Hold to Talk (Speak in Kannada / ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡಿ)"}{" "}
               {speechSupported && (
                 <span className="font-bold text-emerald-700">(kn-IN)</span>
               )}
@@ -1669,7 +1985,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
           )}
         </div>
 
-        {/* Hold-to-Talk Mic + Always-Visible Demo & Kelisuttilla Triggers */}
+        {/* Hold-to-Talk Mic + Always-Visible Demo & Couldn't Hear Triggers */}
         <div className="flex items-center justify-between gap-2.5">
           {/* Path 2: Always-visible Demo button */}
           <button
@@ -1679,7 +1995,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
             className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-slate-900 px-3 py-2 text-center text-xs font-extrabold text-white shadow-sm transition hover:bg-slate-800 active:scale-95 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-            <span className="leading-tight">Demo (Polio + Iron) • ಡೆಮೊ</span>
+            <span className="leading-tight">Demo (Polio + Iron)</span>
           </button>
 
           {/* Path 1: Massive Center Hold-to-Talk Button */}
@@ -1699,7 +2015,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
               onTouchCancel={stopRecording}
               onContextMenu={(e) => e.preventDefault()}
               disabled={isProcessing}
-              aria-label="Hold to Talk in Kannada"
+              aria-label="Hold to Talk"
               aria-pressed={isRecording}
               className={`hold-to-talk-surface relative flex h-20 w-20 items-center justify-center rounded-full shadow-lg ring-4 transition-transform focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-700 disabled:cursor-not-allowed disabled:opacity-60 ${
                 isRecording
@@ -1717,10 +2033,10 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
             </button>
           </div>
 
-          {/* Path 3: Always-visible Kelisuttilla unclear trigger */}
+          {/* Path 3: Always-visible Couldn't Hear trigger */}
           <button
             type="button"
-            onClick={handleKelisuttillaButton}
+            onClick={handleCouldntHearButton}
             disabled={isProcessing || isRecording}
             className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl border-2 border-amber-500 bg-amber-100 px-3 py-2 text-center text-xs font-extrabold text-slate-950 shadow-xs transition hover:bg-amber-200 active:scale-95 disabled:opacity-50"
           >
@@ -1728,7 +2044,7 @@ export default function VoiceRecorder({ hasGeminiKey }: VoiceRecorderProps) {
               className="h-3.5 w-3.5 shrink-0 text-amber-800"
               aria-hidden="true"
             />
-            <span className="leading-tight">Kelisuttilla</span>
+            <span className="leading-tight">Couldn&apos;t Hear</span>
           </button>
         </div>
       </footer>
